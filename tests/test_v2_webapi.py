@@ -193,7 +193,8 @@ def test_api_errors_and_registered_routes(storage):
     assert run(api.delete_quote())["status"] == "error"
 
 
-def test_forward_archive_transport_fields_and_no_image(web):
+def test_new_forward_archive_is_image_with_preview(web):
+    """新保存的合并转发固化为带头像长图：管理页按图片展示并可预览。"""
     import base64 as _b64
     from v2_helpers import png_bytes as _png
     api, svc, storage = web
@@ -210,13 +211,72 @@ def test_forward_archive_transport_fields_and_no_image(web):
     _set_query({"page": 1, "page_size": 20})
     rows = run(api.list_quotes())["data"]["quotes"]
     row = [q for q in rows if q["id"] == res["id"]][0]
-    assert row["transport"] == "forward" and row["forward_count"] == 1
-    assert row["image_count"] == 0 and row["preview_count"] == 0 and row["rendered_count"] == 0
+    assert row["transport"] == "image" and row["forward_count"] == 0
+    assert row["image_count"] == 1 and row["preview_count"] == 1 and row["rendered_count"] == 1
     assert row["materialized"] is True
     _set_query({"quote_id": res["id"], "session": UMO_GROUP})
     d = run(api.get_quote_detail())["data"]
-    assert d["transport"] == "forward" and d["forward_count"] == 1
-    assert d["has_release"] is True and d["preview_count"] == 0
+    assert d["transport"] == "image" and d["forward_count"] == 0
+    assert d["has_release"] is True and d["preview_count"] == 1
     _set_query({"quote_id": res["id"], "index": 0})
     img = run(api.get_image())
+    assert img["status"] == "ok" and img["data"]["mime"] == "image/png"
+    assert _b64.b64decode(img["data"]["b64"]).startswith(b"\x89PNG")
+
+
+def test_old_snapshot_forward_archive_transport_fields_and_no_image(web):
+    """历史/旧式冻结快照转发：管理页仍显示合并转发、无图片预览。"""
+    from v2_helpers import save_old_forward
+    from v2_helpers import png_bytes as _png
+    import hashlib
+    from astrbot_plugin_archiver.render import probe_image
+    api, svc, storage = web
+    png = _png((10, 10))
+    digest = hashlib.sha256(png).hexdigest()
+    info = probe_image(png)
+    doc = {"kind": "forward", "id": "f" * 32, "sender": {"id": "20001", "name": "外层"},
+           "timestamp": 100, "content": [],
+           "children": [
+               {"sender": {"id": "30003", "name": "丙"}, "timestamp": 3,
+                "content": [{"type": "text", "text": "转发图片"},
+                            {"type": "image", "resource": digest}]},
+           ]}
+    aid, payload = save_old_forward(storage, doc, {digest: png}, {digest: info})
+    _set_query({"page": 1, "page_size": 20})
+    rows = run(api.list_quotes())["data"]["quotes"]
+    row = [q for q in rows if q["id"] == aid][0]
+    assert row["transport"] == "forward" and row["forward_count"] == 1
+    assert row["image_count"] == 0 and row["preview_count"] == 0 and row["rendered_count"] == 0
+    assert row["materialized"] is True
+    _set_query({"quote_id": aid, "session": UMO_GROUP})
+    d = run(api.get_quote_detail())["data"]
+    assert d["transport"] == "forward" and d["forward_count"] == 1
+    assert d["has_release"] is True and d["preview_count"] == 0
+    _set_query({"quote_id": aid, "index": 0})
+    img = run(api.get_image())
     assert img["status"] != "ok" and "合并转发" in str(img.get("message") or img.get("data") or "")
+
+
+def test_legacy_forward_still_shows_forward_transport(web):
+    """旧版 legacy 转发待重建为合并转发，管理页仍按合并转发展示。"""
+    from astrbot_plugin_archiver.models import Quote
+    api, svc, storage = web
+    doc = {"kind": "forward", "id": "e" * 32, "sender": {"id": "1", "name": "合并转发"},
+           "timestamp": 0, "children": [{"sender": {"id": "2", "name": "人"}, "timestamp": 0,
+                                         "content": [{"type": "text", "text": "旧转发"}]}],
+           "content": []}
+    q = Quote(id=doc["id"], session=UMO_GROUP, message_id="oldfw", sender_id="1",
+              sender_name="合并转发", text="[聊天记录]", forward_nodes=[], archived_at_ts=1.0)
+    with storage._db() as conn:
+        storage._import_legacy_quote(conn, q)
+        conn.execute("UPDATE v2_archives SET doc=? WHERE id=?", (json.dumps(doc, ensure_ascii=False), q.id))
+    with storage._db() as conn:
+        row = conn.execute("SELECT status FROM v2_archives WHERE id=?", (q.id,)).fetchone()
+        assert row["status"] == "legacy"
+    _set_query({"page": 1, "page_size": 20})
+    rows = run(api.list_quotes())["data"]["quotes"]
+    row = [x for x in rows if x["id"] == q.id][0]
+    assert row["transport"] == "forward" and row["forward_count"] == 1
+    _set_query({"quote_id": q.id, "session": UMO_GROUP})
+    d = run(api.get_quote_detail())["data"]
+    assert d["transport"] == "forward"

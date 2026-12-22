@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import io
+import hashlib
 import time
 import unicodedata
 from dataclasses import dataclass
@@ -36,6 +37,20 @@ SUBTEXT = "#66707c"
 ACCENT = "#3370ff"
 QUOTE_BG = "#f6f8fb"
 QUOTE_BORDER = "#e3e8ef"
+
+# 合并转发长图里的发言者头像：非头像侧用首字圆底占位。
+AVATAR_SIZE = 46
+AVATAR_GAP = 12
+AVATAR_PALETTE = (
+    ("#dbe7ff", "#2456c9"),
+    ("#dff3e4", "#1f7a43"),
+    ("#ffe8cc", "#a8590c"),
+    ("#f3e0ff", "#7a35a8"),
+    ("#ffe0e6", "#b32b4f"),
+    ("#d9f1f3", "#1a6e78"),
+    ("#e6e9f5", "#3f4a8a"),
+    ("#fbe9c8", "#8a6508"),
+)
 
 _FORMAT_EXT = {
     "JPEG": "jpg",
@@ -206,6 +221,17 @@ class _Img:
     image: Any
 
 
+@dataclass
+class _Avatar:
+    x: int
+    y: int
+    size: int
+    image: Any
+    fill: str
+    initial: str
+    initial_fill: str
+
+
 class _Layout:
     """向一个虚拟画布追加操作；不立即绘制，以便整体平移嵌套卡片。"""
 
@@ -339,6 +365,24 @@ class _Layout:
     ) -> None:
         self.ops.append(_Rect((x, y, x + w - 1, y + h - 1), fill, outline, radius, role))
 
+    def avatar(self, uin: str, name: str, data: bytes | None, x: int) -> None:
+        """在 x 处当前 y 放一个圆形头像（无图时首字圆底占位）；不推进 y。"""
+        uin = str(uin or "").strip()
+        label = _first_grapheme(name)
+        key = (uin or name or "?").encode("utf-8")
+        fill, ink = AVATAR_PALETTE[
+            int(hashlib.md5(key).hexdigest()[:8], 16) % len(AVATAR_PALETTE)
+        ]
+        frame = None
+        if data:
+            try:
+                frame = _avatar_frame(data, AVATAR_SIZE)
+            except RenderError:
+                frame = None
+        self.ops.append(
+            _Avatar(x, self.y, AVATAR_SIZE, frame, fill, label, ink)
+        )
+
     def draw(self, height: int) -> bytes:
         canvas = PILImage.new("RGB", (self.width, height), BG)
         draw = ImageDraw.Draw(canvas)
@@ -365,7 +409,60 @@ class _Layout:
                     canvas.paste(op.image, (op.x, op.y), op.image)
                 else:
                     canvas.paste(op.image, (op.x, op.y))
+            elif isinstance(op, _Avatar):
+                if op.image is not None:
+                    canvas.paste(op.image, (op.x, op.y), op.image)
+                else:
+                    draw.ellipse(
+                        (op.x, op.y, op.x + op.size - 1, op.y + op.size - 1),
+                        fill=op.fill,
+                    )
+                    if op.initial:
+                        font = _font(max(14, op.size // 2), True)
+                        box = draw.textbbox((0, 0), op.initial, font=font)
+                        tw = box[2] - box[0]
+                        th = box[3] - box[1]
+                        draw.text(
+                            (
+                                op.x + (op.size - tw) / 2 - box[0],
+                                op.y + (op.size - th) / 2 - box[1],
+                            ),
+                            op.initial,
+                            font=font,
+                            fill=op.initial_fill,
+                        )
         return canvas
+
+
+def _first_grapheme(name: str) -> str:
+    text = str(name or "").strip()
+    if not text:
+        return "?"
+    cluster = _graphemes(text) if text else []
+    return cluster[0] if cluster else "?"
+
+
+def _avatar_frame(data: bytes, size: int) -> Any:
+    """把任意头像字节裁成居中正方形并做成圆形 RGBA 位图。"""
+    try:
+        with PILImage.open(io.BytesIO(data)) as im:
+            if getattr(im, "is_animated", False) or getattr(im, "n_frames", 1) > 1:
+                im.seek(0)
+            frame = im.convert("RGB")
+    except Exception as exc:  # noqa: BLE001
+        raise RenderError(f"头像图片无法解码：{exc}") from exc
+    w, h = frame.size
+    side = min(w, h)
+    left = (w - side) // 2
+    top = (h - side) // 2
+    frame = frame.crop((left, top, left + side, top + side))
+    frame = frame.resize((size, size), PILImage.LANCZOS).convert("RGBA")
+    scale = 4
+    mask = PILImage.new("L", (size * scale, size * scale), 0)
+    ImageDraw.Draw(mask).ellipse((0, 0, size * scale - 1, size * scale - 1), fill=255)
+    mask = mask.resize((size, size), PILImage.LANCZOS)
+    frame.putalpha(mask)
+    return frame
 
 
 # ---------- 文档绘制 ----------
@@ -395,6 +492,68 @@ def _node_name(node: dict) -> str:
     return str(sender.get("name") or sender.get("id") or "未知用户")
 
 
+def _node_uin(node: dict) -> str:
+    sender = node.get("sender") or {}
+    return str(sender.get("id") or "").strip()
+
+
+def _draw_forward_node(
+    L: _Layout,
+    node: dict,
+    images: Mapping[str, bytes],
+    avatars: Mapping[str, bytes] | None,
+    x: int,
+    width: int,
+    header_size: int,
+    body_size: int,
+    depth: int,
+    image_max_height: int,
+    tz: Any = None,
+) -> None:
+    """画一个转发子节点；带头像时头像在左，昵称与正文在右。"""
+    ts = int(node.get("timestamp") or 0)
+    header = _node_name(node) + (f"  ·  {_fmt_ts(ts, tz)}" if ts else "")
+    if avatars is None:
+        L.text(header, header_size, True, TEXT, x, width)
+        L.gap(2)
+        _draw_blocks(
+            L,
+            node.get("content") or [],
+            images,
+            x,
+            width,
+            body_size,
+            depth,
+            image_max_height=image_max_height,
+            tz=tz,
+        )
+        return
+    text_x = x + AVATAR_SIZE + AVATAR_GAP
+    text_w = max(1, width - AVATAR_SIZE - AVATAR_GAP)
+    start_y = L.y
+    uin = _node_uin(node)
+    data = avatars.get(uin) if uin else None
+    # 头像略高于头行：圆顶与昵称行留一点视觉平衡，不覆盖后续节点。
+    L.avatar(uin, _node_name(node), data, x)
+    L.text(header, header_size, True, TEXT, text_x, text_w)
+    L.gap(2)
+    _draw_blocks(
+        L,
+        node.get("content") or [],
+        images,
+        text_x,
+        text_w,
+        body_size,
+        depth,
+        image_max_height=image_max_height,
+        tz=tz,
+        avatars=avatars,
+    )
+    # 正文比头像矮时仍给头像留足高度，保证下一个节点不压住头像。
+    if L.y < start_y + AVATAR_SIZE:
+        L.y = start_y + AVATAR_SIZE
+
+
 def _draw_blocks(
     L: _Layout,
     blocks: list[dict],
@@ -405,6 +564,7 @@ def _draw_blocks(
     depth: int = 0,
     image_max_height: int = 640,
     tz: Any = None,
+    avatars: Mapping[str, bytes] | None = None,
 ) -> None:
     if depth > 8:
         raise RenderLimitError("合并转发嵌套超过 8 层，无法安全渲染")
@@ -438,7 +598,9 @@ def _draw_blocks(
         elif kind == "forward":
             any_block = True
             children = block.get("children") or []
-            _draw_forward_card(L, children, images, x, width, size, depth + 1, tz=tz)
+            _draw_forward_card(
+                L, children, images, x, width, size, depth + 1, tz=tz, avatars=avatars
+            )
     if not any_block:
         L.text(PLACEHOLDER_EMPTY, size, False, SUBTEXT, x, width)
 
@@ -452,6 +614,7 @@ def _draw_forward_card(
     size: int,
     depth: int,
     tz: Any = None,
+    avatars: Mapping[str, bytes] | None = None,
 ) -> None:
     if depth > 8:
         raise RenderLimitError("合并转发嵌套超过 8 层，无法安全渲染")
@@ -472,19 +635,17 @@ def _draw_forward_card(
             continue
         if i:
             inner.gap(12)
-        ts = int(child.get("timestamp") or 0)
-        header = _node_name(child) + (f"  ·  {_fmt_ts(ts, tz)}" if ts else "")
-        inner.text(header, 22, True, TEXT, pad, inner_w)
-        inner.gap(2)
-        _draw_blocks(
+        _draw_forward_node(
             inner,
-            child.get("content") or [],
+            child,
             images,
+            avatars,
             pad,
             inner_w,
+            22,
             max(20, size - 1),
             depth,
-            image_max_height=max(160, min(520, L.max_height // 4)),
+            max(160, min(520, L.max_height // 4)),
             tz=tz,
         )
     inner.gap(pad)
@@ -512,6 +673,7 @@ def render_archive(
     doc: dict,
     images: Mapping[str, bytes] | None = None,
     *,
+    avatars: Mapping[str, bytes] | None = None,
     width: int = DEFAULT_WIDTH,
     max_height: int = DEFAULT_MAX_HEIGHT,
     tzname: str = "Asia/Shanghai",
@@ -524,6 +686,8 @@ def render_archive(
     if not isinstance(doc, dict):
         raise RenderError("文档格式错误")
     images = images or {}
+    # 显式传入映射（即使为空）表示「带头像列」的新式转发；None 保持旧版无头像布局。
+    avatar_map = avatars
     content_w = width - PADDING * 2
     inner_w = content_w - CARD_PAD * 2
     kind = str(doc.get("kind") or "message")
@@ -561,18 +725,14 @@ def render_archive(
                 continue
             if i:
                 inner.gap(14)
-            child_ts = int(child.get("timestamp") or 0)
-            child_header = _node_name(child)
-            if child_ts:
-                child_header += f"  ·  {_fmt_ts(child_ts, tz)}"
-            inner.text(child_header, 23, True, TEXT, CARD_PAD, inner_w)
-            inner.gap(2)
-            _draw_blocks(
+            _draw_forward_node(
                 inner,
-                child.get("content") or [],
+                child,
                 images,
+                avatar_map,
                 CARD_PAD,
                 inner_w,
+                23,
                 27,
                 depth=0,
                 image_max_height=640,

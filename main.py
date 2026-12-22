@@ -56,7 +56,7 @@ def _is_onebot(event) -> bool:
 @register(
     PLUGIN_NAME,
     "WorldHim",
-    "OneBot v11 语录：收藏消息与合并转发到本地，普通消息只发固化图片、合并转发只发本地快照，支持本地及可选智能检索。",
+    "OneBot v11 语录：收藏消息与合并转发到本地，普通消息发固化图片、新合并转发生成带头像长图、旧转发保持本地快照回放，支持本地及可选智能检索。",
     PLUGIN_VERSION,
 )
 class ArchiverPlugin(Star):

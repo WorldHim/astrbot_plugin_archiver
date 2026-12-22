@@ -1,8 +1,8 @@
 """v2 业务服务：归档、固化发送内容、调用、删除、检索。
 
-发送只读本地已固化内容：普通消息读 v2_release 的图片清单，合并转发读
-v2_forward_release 的节点快照并从 v2/originals 取原件。发送时不调用渲染器、
-不拉取图片、不引用原消息，也不退回文字。
+发送只读本地已固化内容：普通消息与新式转发长图读 v2_release 的图片清单，
+旧式转发读 v2_forward_release 的节点快照并从 v2/originals 取原件。发送时
+不调用渲染器、不拉取图片、不引用原消息，也不退回文字。
 """
 from __future__ import annotations
 
@@ -29,6 +29,7 @@ from .constants import (
     PLATFORM_NAME,
 )
 from .content import DocumentError, ParsedMessage, extract_message
+from .avatars import fetch_avatars
 from .forward import (
     ForwardPayloadError, apply_info_sender, build_forward_release,
     normalize_forward_message, payload_images, to_onebot_messages,
@@ -36,8 +37,8 @@ from .forward import (
 from .models import Quote
 from .onebot import OneBotClient, OneBotError
 from .render import (
-    RenderError, RenderLimitError, is_pure_image_message, probe_image,
-    render_archive,
+    RenderError, RenderLimitError, document_images, is_pure_image_message,
+    probe_image, render_archive,
 )
 from .search import (
     SearchError, SearchQuery, SearchResult, SmartUnavailable, parse_query,
@@ -156,7 +157,7 @@ class Service:
     # ---------- 归档 ----------
 
     async def archive(self, event: Any, *, owner_arg: str = "") -> dict[str, Any]:
-        """解析被回复的 OneBot 消息，固化发送内容（普通消息图片 / 合并转发快照），并发送同一份预览。"""
+        """解析被回复的 OneBot 消息，固化发送内容（普通消息图片 / 新转发长图 / 旧式转发快照），并发送同一份预览。"""
         self.enforce_platform(event)
         reply_id = self._reply_id(event)
         if not reply_id:
@@ -211,22 +212,29 @@ class Service:
         if not docutil.segments(doc):
             raise ArchiveError("被回复的消息没有可保存的内容。")
 
-        # 固化发送产物：转发消息冻结为合并转发快照（图片取本地原件），
+        # 固化发送产物：新保存的转发生成带头像的归档长图（图片取本地原件），
         # 纯图片普通消息直接指向已校验原图，其余普通消息排成一张长图。
         doc = dict(doc)
         doc["id"] = uuid.uuid4().hex
         release: list[str]
         forward_payload: dict[str, Any] | None = None
         if kind_of_forward(doc):
-            try:
-                forward_payload = build_forward_release(doc)
-            except ForwardPayloadError as exc:
-                raise ArchiveError(str(exc)) from exc
-            missing = [d for d in payload_images(forward_payload) if d not in parsed.images]
+            # 新保存的合并转发生成带头像的归档长图；旧快照转发仍按原方式发送。
+            missing = [d for d in document_images(doc) if d not in parsed.images]
             if missing:
                 raise ArchiveError("合并转发里的图片原件缺失，未保存。")
-            release = []
-            rendered_digest = ""
+            avatars = await fetch_avatars(doc)
+            try:
+                result = render_archive(
+                    doc, parsed.images, avatars=avatars, tzname=self.tzname()
+                )
+            except RenderLimitError as exc:
+                raise ArchiveError(str(exc)) from exc
+            except RenderError as exc:
+                raise ArchiveError(f"生成存档图片失败：{exc}") from exc
+            rendered_digest = self.storage.save_rendered(result)
+            release = [rendered_digest]
+            forward_payload = None
         elif is_pure_image_message(doc):
             release = [b["resource"] for b in doc.get("content") or [] if b.get("type") == "image"]
             rendered_digest = ""
@@ -360,27 +368,27 @@ class Service:
         if record.status != "ready":
             raise ArchiveError(record.error or "该存档状态不可用。")
         if kind_of_forward(record.doc):
-            # 合并转发：只读本地冻结快照与本地原件，不访问原消息/远端地址。
+            # 旧式转发存档有冻结快照：只读本地快照与本地原件，不访问原消息/远端地址。
             payload = self.storage.get_forward_release(record.id)
-            if payload is None:
-                raise ArchiveError("这个转发存档还没有生成可发送内容，请管理员在管理页重建该条。")
-            try:
-                original = self.storage.archive_resources(record.id)
-            except FileNotFoundError as exc:
-                raise ArchiveError("该转发存档的图片原件缺失，无法发送。") from exc
-            needed = payload_images(payload)
-            images = {d: original[d] for d in needed if d in original}
-            try:
-                messages = to_onebot_messages(payload, images)
-            except ForwardPayloadError as exc:
-                raise ArchiveError(str(exc)) from exc
-            messages = apply_info_sender(messages, str(event.get_self_id() or ""))
-            try:
-                sent_id = await self.onebot.send_forward(event, messages)
-            except OneBotError as exc:
-                raise ArchiveError(str(exc)) from exc
-            self.storage.record_sent_message(str(event.unified_msg_origin), sent_id, record.id)
-            return sent_id
+            if payload is not None:
+                try:
+                    original = self.storage.archive_resources(record.id)
+                except FileNotFoundError as exc:
+                    raise ArchiveError("该转发存档的图片原件缺失，无法发送。") from exc
+                needed = payload_images(payload)
+                images = {d: original[d] for d in needed if d in original}
+                try:
+                    messages = to_onebot_messages(payload, images)
+                except ForwardPayloadError as exc:
+                    raise ArchiveError(str(exc)) from exc
+                messages = apply_info_sender(messages, str(event.get_self_id() or ""))
+                try:
+                    sent_id = await self.onebot.send_forward(event, messages)
+                except OneBotError as exc:
+                    raise ArchiveError(str(exc)) from exc
+                self.storage.record_sent_message(str(event.unified_msg_origin), sent_id, record.id)
+                return sent_id
+            # 没有转发快照的新式转发存档：发送保存时固化的带头像长图。
         paths = self.usable_paths(record)
         try:
             sent_id = await self.onebot.send_images(event, [str(p) for p in paths])

@@ -200,26 +200,22 @@ def test_archive_nested_forward_children_and_owner(storage):
     assert nested["type"] == "forward" and nested["children"][0]["sender"]["name"] == "丙"
     # merged-forward archive default owner = sender of its last child (乙, 30002).
     assert storage.owner_of(rec.id)["id"] == "30002"
-    # images within nested forward registered and embedded in the frozen forward snapshot
+    # 新保存的合并转发：原图照常登记，发送产物是一张带头像的固化长图。
     assert len(storage.archive_resources(rec.id)) == 1
-    assert storage.release(rec.id) == []
-    payload = storage.get_forward_release(rec.id)
-    assert payload is not None and len(payload["messages"]) == 4  # 3 source nodes + info node
-    from astrbot_plugin_archiver.forward import payload_images
-    assert len(payload_images(payload)) == 1
+    released = storage.release(rec.id)
+    assert len(released) == 1
+    assert storage.get_forward_release(rec.id) is None
+    rendered = storage.release_paths(rec.id)[0].read_bytes()
+    assert rendered.startswith(b"\x89PNG")
     send_calls = [c for c in ob.calls if c[0].startswith("send_")]
-    assert send_calls and send_calls[0][0] == "send_group_forward_msg"
-    msgs = send_calls[0][1]["messages"]
-    assert len(msgs) == 4
-    # nested node expanded flat with its own author, time and base64 image.
-    # Order: 甲(outer text), 丙(inner text+image), 乙(outer last text), info node.
-    assert [m["data"]["nickname"] for m in msgs] == ["甲", "丙", "乙", "语录档案"]
-    inner_node = msgs[1]
-    assert inner_node["data"]["user_id"] == "30003" and inner_node["data"]["nickname"] == "丙"
-    assert inner_node["data"]["time"] == 3
-    img_seg = [c for c in inner_node["data"]["content"] if c["type"] == "image"][0]
-    assert img_seg["data"]["file"].startswith("base64://")
-    assert base64.b64decode(img_seg["data"]["file"][9:]) == png_bytes((12, 12))
+    assert send_calls and send_calls[0][0] == "send_group_msg"
+    seg = send_calls[0][1]["message"][0]
+    assert seg["type"] == "image" and seg["data"]["file"] == "base64://" + base64.b64encode(rendered).decode()
+    # nested child and its image are both present in the rendered long image
+    from astrbot_plugin_archiver.render import document_images
+    doc_json = json.dumps(rec.doc, ensure_ascii=False)
+    assert "内层文字" in doc_json and "末条" in doc_json
+    assert len(document_images(rec.doc)) == 1
     # both nested children searchable
     from astrbot_plugin_archiver.search import parse_query, search_local
     for raw_q in ["内层文字", "--人 30003", "--人 乙", "外层"]:
@@ -437,72 +433,64 @@ def _forward_ob(message_id="fmsg", text="转发文字", image_sizes=None, nested
     return OneBot({message_id: msg}, {"top": {"messages": nodes}})
 
 
-def test_forward_text_archive_sends_forward_not_image(storage, monkeypatch):
+def test_forward_text_archive_is_saved_as_long_image(storage):
+    """新保存的合并转发生成带头像长图，不再发合并转发卡片。"""
     svc, _ = make_service(storage)
     ob = _forward_ob(text="纯文字转发")
-    def boom(*a, **k):
-        raise AssertionError("forward archive must not render a long image")
-    monkeypatch.setattr("astrbot_plugin_archiver.service.render_archive", boom)
     out = archive_png(svc, mid="fmsg", onebot=ob)
     assert out["kind"] == "forward"
     sends = [c for c in ob.calls if c[0].startswith("send_")]
-    assert len(sends) == 1 and sends[0][0] == "send_group_forward_msg"
+    assert len(sends) == 1 and sends[0][0] == "send_group_msg"
     params = sends[0][1]
-    assert "message" not in params and "messages" in params
-    msgs = params["messages"]
-    assert msgs[0]["type"] == "node"
-    data = msgs[0]["data"]
-    assert data["user_id"] == "30001" and data["nickname"] == "甲" and data["time"] == 1700000000
-    assert {"type": "text", "data": {"text": "纯文字转发"}} in data["content"]
-    assert msgs[-1]["data"]["nickname"] == "语录档案"
-    assert msgs[-1]["data"]["user_id"] == "9000"
-    assert msgs[-1]["data"]["content"][0]["data"]["text"].startswith("编号：")
-    assert storage.release(out["id"]) == []
-    stored = storage.get_forward_release(out["id"])["messages"]
-    assert len(stored) == 2
-    assert stored[-1]["sender_id"] == ""
+    assert "messages" not in params and "message" in params
+    assert params["message"][0]["type"] == "image"
+    assert storage.get_forward_release(out["id"]) is None
+    paths = storage.release_paths(out["id"])
+    assert len(paths) == 1 and paths[0].suffix == ".png"
+    assert len(storage.release(out["id"])) == 1
+    # frozen: replay uses the same stored PNG bytes, not a re-render
+    assert ob.calls[-1][1]["message"][0]["data"]["file"] == "base64://" + base64.b64encode(paths[0].read_bytes()).decode()
 
 
-def test_forward_images_embedded_from_local_originals(storage):
+def test_forward_images_keep_originals_and_render_into_long_image(storage):
     svc, _ = make_service(storage)
     sizes = [(14, 9), (20, 12)]
     ob = _forward_ob(text="图文转发", image_sizes=sizes)
     out = archive_png(svc, mid="fmsg", onebot=ob)
-    payload = storage.get_forward_release(out["id"])
-    assert payload is not None
-    imgs = [b for b in payload["messages"][0]["content"] if b["type"] == "image"]
-    assert len(imgs) == 2
+    assert storage.get_forward_release(out["id"]) is None
     origins = storage.archive_resources(out["id"])
     assert len(origins) == 2
-    send = [c for c in ob.calls if c[0] == "send_group_forward_msg"][0][1]["messages"]
-    sent_imgs = [b for b in send[0]["data"]["content"] if b["type"] == "image"]
-    assert len(sent_imgs) == 2
-    # Each sent image is the exact local original bytes (in order), encoded in base64.
-    raw = [base64.b64decode(seg["data"]["file"][len("base64://"):]) for seg in sent_imgs]
-    assert raw == [png_bytes(s) for s in sizes]
-    for seg in sent_imgs:
-        assert seg["data"]["file"].startswith("base64://")
-    # Stored originals are byte-identical too.
-    assert sorted(origins.values()) == sorted(raw)
+    assert sorted(origins.values()) == sorted(png_bytes(s) for s in sizes)
+    release = storage.release_paths(out["id"])
+    assert len(release) == 1 and release[0].read_bytes().startswith(b"\x89PNG")
+    sends = [c for c in ob.calls if c[0].startswith("send_")]
+    assert [s[0] for s in sends] == ["send_group_msg"]
 
 
-def test_forward_nested_expanded_flat_in_order(storage):
+def test_forward_nested_children_kept_in_order_in_doc(storage):
     svc, _ = make_service(storage)
     ob = _forward_ob(text="外层", nested=True)
     out = archive_png(svc, mid="fmsg", onebot=ob)
-    payload = storage.get_forward_release(out["id"])
-    names = [m["sender_name"] for m in payload["messages"]]
-    assert names == ["甲", "内人", "深层", "语录档案"]
-    assert payload["messages"][2]["time"] == 1700000009
-    assert payload["messages"][2]["content"][0]["text"] == "深层文字"
+    assert storage.get_forward_release(out["id"]) is None
+    rec = storage.get_archive(out["id"])
+    assert rec.doc["children"][0]["sender"]["name"] == "甲"
+    inner_block = rec.doc["children"][0]["content"][1]
+    assert inner_block["type"] == "forward"
+    assert inner_block["children"][0]["sender"]["name"] == "内人"
+    deeper = inner_block["children"][0]["content"][1]
+    assert deeper["children"][0]["sender"]["name"] == "深层"
+    assert deeper["children"][0]["content"][0]["text"] == "深层文字"
+    from astrbot_plugin_archiver.avatars import collect_avatar_ids
+    assert collect_avatar_ids(rec.doc) == ["30001", "39999", "38888"]
 
 
-def test_forward_survives_original_deleted_and_no_fetch_on_replay(storage, monkeypatch):
-    """After original message/forward disappear, replay still sends the frozen snapshot."""
+def test_forward_long_image_survives_original_deleted_no_fetch_on_replay(storage, monkeypatch):
+    """新转发长图冻结后：原消息/转发被删，重放仍只发本地固化 PNG，不再渲染或下载。"""
     svc, _ = make_service(storage)
     ob = _forward_ob(text="冻结内容", image_sizes=[(18, 10)])
     out = archive_png(svc, mid="fmsg", onebot=ob)
     rec = storage.get_archive(out["id"])
+    stored_png = storage.release_paths(out["id"])[0].read_bytes()
     calls_before = len(ob.calls)
     # Simulate deletion of the original QQ messages: all lookup APIs fail.
     def gone(**kwargs):
@@ -517,26 +505,25 @@ def test_forward_survives_original_deleted_and_no_fetch_on_replay(storage, monke
         return table
     ob.responses = broken_responses
     def boom(*a, **k):
-        raise AssertionError("must not render/fetch during forward replay")
+        raise AssertionError("must not render/fetch during forward image replay")
     monkeypatch.setattr("astrbot_plugin_archiver.service.render_archive", boom)
     monkeypatch.setattr("astrbot_plugin_archiver.service.probe_image", boom)
+    monkeypatch.setattr("astrbot_plugin_archiver.service.fetch_avatars", boom)
     monkeypatch.setattr(svc.onebot, "fetch_image", boom)
     monkeypatch.setattr(svc.onebot, "fetch_forward", boom)
     ev = reply_event(reply_id="x", onebot=ob)
     sent_id = run(svc.send_archive(ev, rec))
     assert sent_id
     new_calls = ob.calls[calls_before:]
-    assert len(new_calls) == 1 and new_calls[0][0] == "send_group_forward_msg"
-    msgs = new_calls[0][1]["messages"]
-    img_seg = [b for b in msgs[0]["data"]["content"] if b["type"] == "image"][0]
-    assert base64.b64decode(img_seg["data"]["file"][9:]) == png_bytes((18, 10))
-    assert msgs[0]["data"]["content"][0]["data"]["text"] == "冻结内容"
+    assert len(new_calls) == 1 and new_calls[0][0] == "send_group_msg"
+    seg = new_calls[0][1]["message"][0]
+    assert base64.b64decode(seg["data"]["file"][9:]) == stored_png
     # Reply-delete mapping: the forward message id is recorded.
     qid = storage.find_quote_id_by_sent_message(UMO_GROUP, sent_id)
     assert qid == out["id"]
 
 
-def test_forward_send_failure_single_call_no_fallback(storage):
+def test_forward_image_send_failure_single_call_no_fallback(storage):
     svc, _ = make_service(storage)
     ob = _forward_ob(text="失败转发")
     out = archive_png(svc, mid="fmsg", onebot=ob)
@@ -552,26 +539,23 @@ def test_forward_send_failure_single_call_no_fallback(storage):
     ev.bot.api = FailApi(ob)
     with pytest.raises(ArchiveError) as e:
         run(svc.send_archive(ev, rec))
-    assert "发送合并转发失败" in str(e.value)
+    assert "发送图片失败" in str(e.value)
     new_calls = ob.calls[before:]
-    assert len(new_calls) == 1 and new_calls[0][0] == "send_group_forward_msg"
+    assert len(new_calls) == 1 and new_calls[0][0] == "send_group_msg"
 
 
-def test_forward_missing_original_file_not_sent(storage):
+def test_forward_missing_release_file_not_sent(storage):
     svc, _ = make_service(storage)
     ob = _forward_ob(text="图", image_sizes=[(16, 8)])
     out = archive_png(svc, mid="fmsg", onebot=ob)
     rec = storage.get_archive(out["id"])
-    for path in storage.archive_resources(out["id"]).values():
-        pass
-    # remove the single local original on disk
-    for digest in list(storage.archive_resources(out["id"])):
-        path = storage.resource_path(digest)
-        path.unlink()
+    # remove the固化长图 on disk
+    release_path = storage.release_paths(out["id"])[0]
+    release_path.unlink()
     before = len(ob.calls)
     with pytest.raises(ArchiveError) as e:
         run(svc.send_archive(reply_event(reply_id="x", onebot=ob), rec))
-    assert "原件缺失" in str(e.value) or "拒绝" in str(e.value)
+    assert "缺失" in str(e.value) or "没有" in str(e.value)
     assert len(ob.calls) == before
 
 
@@ -626,8 +610,8 @@ def test_forward_with_inline_text_mixed_stays_image(storage):
     assert len(storage.release(out["id"])) == 1
 
 
-def test_forward_gif_original_bytes_preserved_in_snapshot(storage):
-    """Animated GIF inside a forward: snapshot references original bytes; send embeds the exact GIF."""
+def test_forward_gif_original_bytes_preserved_and_rendered_first_frame(storage):
+    """合并转发里的动图：原图按原件保存，长图只画首帧；不再有转发快照。"""
     import base64 as _b64, io
     from PIL import Image as PILImage
     svc, _ = make_service(storage)
@@ -647,9 +631,10 @@ def test_forward_gif_original_bytes_preserved_in_snapshot(storage):
     out_res = archive_png(svc, mid="gif1", onebot=ob)
     originals = list(storage.archive_resources(out_res["id"]).values())
     assert originals == [gif]
-    send = [c for c in ob.calls if c[0] == "send_group_forward_msg"][-1][1]["messages"]
-    sent = [b for b in send[0]["data"]["content"] if b["type"] == "image"][0]
-    assert _b64.b64decode(sent["data"]["file"][9:]) == gif
+    assert storage.get_forward_release(out_res["id"]) is None
+    sends = [c for c in ob.calls if c[0].startswith("send_")]
+    assert [s[0] for s in sends] == ["send_group_msg"]
+    assert _b64.b64decode(sends[0][1]["message"][0]["data"]["file"][9:]).startswith(b"\x89PNG")
 
 
 def test_rebuilt_legacy_archive_sends_with_custom_platform_id_umo(storage):

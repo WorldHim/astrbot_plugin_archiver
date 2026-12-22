@@ -155,5 +155,21 @@ def simple_png_release(store: V2Store):
     return digest, result
 
 
+def save_old_forward(store: V2Store, doc: dict, images: dict[str, bytes] | None = None,
+                     infos: dict | None = None, message_id: str | None = None):
+    """直接写入一条旧式（冻结转发快照）的 ready 转发存档，模拟历史数据。"""
+    from astrbot_plugin_archiver.forward import build_forward_release
+
+    payload = build_forward_release(doc)
+    sender = doc.get("sender") or {}
+    quote = Quote(
+        id=doc["id"], session=UMO_GROUP, message_id=message_id or f"old-{doc['id'][:12]}",
+        sender_id=str(sender.get("id") or ""), sender_name=str(sender.get("name") or "合并转发"),
+        text="[聊天记录]", forward_nodes=[], archived_at_ts=123.0,
+    )
+    store.save_archive(quote, doc, images or {}, infos or {}, [], forward_payload=payload)
+    return quote.id, payload
+
+
 def run(coro):
     return asyncio.run(coro)

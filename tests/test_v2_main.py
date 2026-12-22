@@ -292,8 +292,8 @@ def test_quote_numeric_owner_not_mistaken_for_missing_code(tmp_path):
     assert "没有找到编号" in out2[0][1]
 
 
-def test_save_forward_preview_sends_forward_and_quote_replays_after_deletion(tmp_path):
-    """Handler-level: /保存 preview is a merged forward; /语录 replays it locally after original deletion."""
+def test_save_forward_preview_is_long_image_and_quote_replays_after_deletion(tmp_path):
+    """Handler-level: 新保存的转发以带头像长图发送；/语录 在原消息删除后仍重放同一张固化 PNG。"""
     import base64 as _b64
     from conftest import collect
     from v2_helpers import png_bytes as _png
@@ -312,8 +312,9 @@ def test_save_forward_preview_sends_forward_and_quote_replays_after_deletion(tmp
     out = collect(plugin.rudian(ev))
     assert "已收录" in out[0][1]
     sends = [c for c in ob.calls if c[0].startswith("send_")]
-    assert len(sends) == 1 and sends[0][0] == "send_group_forward_msg"
-    assert "messages" in sends[0][1]
+    assert len(sends) == 1 and sends[0][0] == "send_group_msg"
+    assert sends[0][1]["message"][0]["type"] == "image"
+    first_png = sends[0][1]["message"][0]["data"]["file"]
     code = out[0][1].split("编号：")[1][:8]
     # Delete the original message & forward from the protocol side; clear recorded lookups.
     ob.msgs.clear(); ob.forwards.clear()
@@ -331,11 +332,9 @@ def test_save_forward_preview_sends_forward_and_quote_replays_after_deletion(tmp
     out2 = collect(plugin.laidiandian(ev2, code))
     assert out2 == []  # sent directly through OneBot, no framework fallback
     new_calls = ob.calls[calls_before:]
-    assert len(new_calls) == 1 and new_calls[0][0] == "send_group_forward_msg"
-    node = new_calls[0][1]["messages"][0]
-    img = [c for c in node["data"]["content"] if c["type"] == "image"][0]
-    assert _b64.b64decode(img["data"]["file"][9:]) == _png((12, 10))
-    # The sent forward message id is recorded (OneBot fake increments from 500 => 502).
+    assert len(new_calls) == 1 and new_calls[0][0] == "send_group_msg"
+    assert new_calls[0][1]["message"][0]["data"]["file"] == first_png
+    # The sent image message id is recorded (OneBot fake increments from 500 => 502).
     with svc.storage._db() as conn:
         ids = [str(r["message_id"]) for r in conn.execute(
             "SELECT message_id FROM sent_messages WHERE session=?", ("aiocqhttp:GroupMessage:12345",))]

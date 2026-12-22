@@ -373,9 +373,18 @@ def _isolated_data_root(request):
     StarTools.get_data_dir = staticmethod(lambda name: base / name)
     _BASE[0] = str(base)
     request.node._archiver_data_root = str(base)
+    # 头像抓取默认走真实网络；单元测试一律禁用，需要验证抓取时由用例自行注入 download。
+    from astrbot_plugin_archiver import avatars as _avatars
+    _old_download = _avatars.download_avatar
+
+    async def _offline_download(uin, **kwargs):
+        raise RuntimeError("test: avatar download disabled")
+
+    _avatars.download_avatar = _offline_download
     try:
         yield
     finally:
+        _avatars.download_avatar = _old_download
         StarTools.get_data_dir = old_fn
         _BASE[0] = old_base
         _shutil.rmtree(base, ignore_errors=True)

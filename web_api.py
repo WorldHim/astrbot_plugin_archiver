@@ -67,6 +67,18 @@ def _forward_count(doc: dict, payload: dict | None) -> int:
     return len(doc.get("children") or [])
 
 
+def _transport(storage, rec) -> tuple[str, dict | None, bool]:
+    """按实际固化产物返回 (发送方式, 转发快照, 是否文档类型为转发)。
+
+    有冻结快照的旧式转发发合并转发；新保存的转发只固化了带头像长图，
+    发送方式是图片。legacy 转发仍按合并转发展示（等待重建）。
+    """
+    is_forward = str(rec.doc.get("kind") or "message") == "forward"
+    payload = storage.get_forward_release(rec.id) if is_forward else None
+    forward_transport = is_forward and (payload is not None or rec.status == "legacy")
+    return ("forward" if forward_transport else "image"), payload, is_forward
+
+
 class QuoteWebApi:
     def __init__(self, service: Service):
         self.service = service
@@ -119,8 +131,9 @@ class QuoteWebApi:
                 return _err("没有找到该语录，请刷新后重试")
             name, kind = title(rec.doc)
             sender = rec.doc.get("sender") or {}
-            forward = str(rec.doc.get("kind") or "message") == "forward"
-            payload = self.storage.get_forward_release(rec.id) if forward else None
+            transport, payload, forward = _transport(self.storage, rec)
+            forward = transport == "forward"
+            release_count = len(self.storage.release(rec.id)) if not forward else 0
             return _ok({
                 "id": rec.id, "code": rec.id[:8], "session": rec.session,
                 "status": rec.status, "error": rec.error,
@@ -128,10 +141,10 @@ class QuoteWebApi:
                 "sender_id": str(sender.get("id") or ""),
                 "kind": kind, "pristine": rec.pristine,
                 "text": "\n".join(text_blocks(rec.doc, include_placeholders=True)),
-                "transport": "forward" if forward else "image",
+                "transport": transport,
                 "forward_count": _forward_count(rec.doc, payload) if forward else 0,
-                "preview_count": 0 if forward else len(self.storage.release(rec.id)),
-                "has_release": bool(payload) if forward else bool(self.storage.release(rec.id)),
+                "preview_count": 0 if forward else release_count,
+                "has_release": bool(payload) if forward else bool(release_count),
             })
         except Exception as exc:  # noqa: BLE001
             logger.error(f"[archiver] webui detail failed: {exc}")
@@ -147,8 +160,9 @@ class QuoteWebApi:
             rec = self._locate(aid, str(q.get("session", "") or ""))
             if rec is None:
                 return _err("没有找到该语录，请刷新后重试")
-            # 管理页显式请求预览图；合并转发没有图片清单，普通存档只有已固化清单才有图可看。
-            if str(rec.doc.get("kind") or "message") == "forward":
+            # 管理页显式请求预览图；仍以合并转发发送的存档没有图片清单。
+            transport, _payload, _forward = _transport(self.storage, rec)
+            if transport == "forward":
                 return _err("合并转发存档以合并转发发送，没有图片预览。")
             paths = self.storage.release_paths(rec.id)
             if index < 0 or index >= len(paths):
@@ -302,22 +316,23 @@ class QuoteWebApi:
         if rec is None:
             return {}
         name, kind = title(rec.doc)
-        forward = str(rec.doc.get("kind") or "message") == "forward"
-        payload = self.storage.get_forward_release(rec.id) if forward else None
+        transport, payload, forward = _transport(self.storage, rec)
+        forward = transport == "forward"
+        release_count = len(self.storage.release(rec.id)) if not forward else 0
         return {
             "id": rec.id, "code": rec.id[:8], "session": rec.session,
             "sender_id": (rec.doc.get("sender") or {}).get("id", ""),
             "sender_name": name,
             "kind": kind,
             "text": "\n".join(text_blocks(rec.doc, include_placeholders=True))[:500],
-            # 合并转发以合并转发发送，不是图片；其可用性由冻结快照决定。
-            "transport": "forward" if forward else "image",
+            # 旧式转发以合并转发发送，可用性由冻结快照决定；新转发长图按图片固化。
+            "transport": transport,
             "forward_count": _forward_count(rec.doc, payload) if forward else 0,
-            "image_count": 0 if forward else len(self.storage.release(rec.id)),
-            "preview_count": 0 if forward else len(self.storage.release(rec.id)),
-            "rendered_count": 0 if forward else len(self.storage.release(rec.id)),
+            "image_count": release_count,
+            "preview_count": release_count,
+            "rendered_count": release_count,
             "status": rec.status, "error": rec.error,
-            "materialized": bool(payload) if forward else bool(self.storage.release(rec.id)),
+            "materialized": bool(payload) if forward else bool(release_count),
             "archived_at_ts": rec.created_at,
         }
 
