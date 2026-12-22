@@ -1,22 +1,26 @@
 {
-  "use_forward": {
-    "description": "以聊天记录(合并转发)形式输出收录回执与语录",
-    "hint": "不支持合并转发的平台(如部分微信/Telegram 接入)可关闭,回退为文本输出",
-    "type": "bool",
-    "default": true
-  },
   "upload_permission": {
     "description": "上传(保存)权限",
     "hint": "群员=所有人；管理员=群管理员+群主+Bot管理员；群主=群主+Bot管理员；Bot管理员=仅Bot管理员。私聊消息无法查询群信息,按Bot管理员判定",
     "type": "string",
-    "options": ["群员", "管理员", "群主", "Bot管理员"],
+    "options": [
+      "群员",
+      "管理员",
+      "群主",
+      "Bot管理员"
+    ],
     "default": "群员"
   },
   "delete_permission": {
     "description": "删除权限",
     "hint": "群员=所有人；管理员=群管理员+群主+Bot管理员；群主=群主+Bot管理员；Bot管理员=仅Bot管理员。私聊消息无法查询群信息,按Bot管理员判定",
     "type": "string",
-    "options": ["群员", "管理员", "群主", "Bot管理员"],
+    "options": [
+      "群员",
+      "管理员",
+      "群主",
+      "Bot管理员"
+    ],
     "default": "管理员"
   },
   "owner_delete": {
@@ -42,10 +46,34 @@
     "type": "bool",
     "default": true
   },
-  "image_compress_threshold_mb": {
-    "description": "收录图片超过该大小时自动压缩(MB)",
-    "hint": "逐步重新编码并等比缩小直到达标;0 表示不压缩,始终保存原图",
+  "timezone": {
+    "description": "日期检索与图片时间显示的时区",
+    "hint": "IANA 时区名，例如 Asia/Shanghai；起止日期均包含当天整天",
+    "type": "string",
+    "default": "Asia/Shanghai"
+  },
+  "search_page_size": {
+    "description": "每页检索结果数",
+    "hint": "默认 5，最大 20",
     "type": "int",
-    "default": 2
+    "default": 5
+  },
+  "llm_search_enabled": {
+    "description": "启用可选的智能检索",
+    "hint": "默认关闭；开启后仍需用户明确输入 /找 描述 --智能。普通检索不会调用模型",
+    "type": "bool",
+    "default": false
+  },
+  "llm_provider_id": {
+    "description": "智能检索使用的 AstrBot 模型提供器 ID",
+    "hint": "留空时使用当前会话的默认对话模型；仅开启智能检索时使用，不在插件内保存密钥",
+    "type": "string",
+    "default": ""
+  },
+  "llm_search_timeout": {
+    "description": "智能检索单次模型调用超时（秒）",
+    "hint": "默认 20，超时后退回本地检索；不影响普通关键词检索",
+    "type": "int",
+    "default": 20
   }
 }

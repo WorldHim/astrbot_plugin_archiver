@@ -10,12 +10,16 @@
     --bg: #f5f7fa; --panel: #ffffff; --text: #1f2329; --text-sub: #646a73;
     --border: #e5e6eb; --primary: #3370ff; --primary-hover: #2b5fd9;
     --danger: #f54a45; --danger-hover: #e33e39; --tag-bg: #f2f3f5;
+    --danger-bg: #fdecec; --ready-bg: #e8f7ee; --ready-text: #14a356;
+    --warn-bg: #fff3dd; --warn-text: #a15c00;
     --hover: #f5f7fa; --input-bg: #ffffff;
   }
   [data-theme="dark"] {
     --bg: #17181a; --panel: #212224; --text: #e8e8e8; --text-sub: #9b9fa8;
     --border: #333537; --primary: #5286ff; --primary-hover: #6e9bff;
     --danger: #f76964; --danger-hover: #ff8a86; --tag-bg: #2c2e30;
+    --danger-bg: #3a2222; --ready-bg: #17352a; --ready-text: #3ddc97;
+    --warn-bg: #3a2f1a; --warn-text: #e5b25a;
     --hover: #2a2b2d; --input-bg: #17181a;
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -35,6 +39,8 @@
     border-radius: 6px; padding: 7px 10px; font-size: 13px; outline: none;
   }
   .toolbar input { flex: 1; min-width: 160px; max-width: 280px; }
+  .toolbar input[type="date"] { flex: 0 0 auto; width: 140px; min-width: 0; max-width: 180px; }
+  .toolbar input#person { flex: 0 1 150px; min-width: 130px; }
   .toolbar select:focus, .toolbar input:focus { border-color: var(--primary); }
   button {
     border: 1px solid var(--border); background: var(--panel); color: var(--text);
@@ -77,6 +83,13 @@
     background: var(--tag-bg); color: var(--text-sub); border-radius: 4px;
     padding: 1px 7px; font-size: 11px; white-space: nowrap;
   }
+  .tag.status-ready { background: var(--ready-bg); color: var(--ready-text); }
+  .tag.status-legacy { background: var(--warn-bg); color: var(--warn-text); }
+  .tag.status-missing { background: var(--danger-bg); color: var(--danger); }
+  .row-error {
+    margin-top: 4px; font-size: 12px; line-height: 1.5;
+    color: var(--danger); word-break: break-word;
+  }
   td.session { max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-sub); font-size: 12px; }
   td.time { white-space: nowrap; color: var(--text-sub); font-size: 12px; }
   td.op { white-space: nowrap; }
@@ -115,14 +128,19 @@
     color: var(--primary, #4a7cf7); font: inherit;
   }
   .img-tag:hover { text-decoration: underline; }
+  .rebuild-btn { color: var(--primary, #4a7cf7); font-size: 13px; }
   .chat-node { width: 100%; padding: 10px 0; border-bottom: 1px solid var(--border, #e0e0e0); }
   .chat-node:last-child { border-bottom: none; }
   .chat-sender { font-weight: 600; font-size: 13px; }
-  .chat-time { font-weight: 400; font-size: 12px; color: var(--text-secondary, #888); margin-left: 6px; }
   .chat-text { margin: 4px 0 0 12px; white-space: pre-wrap; word-break: break-word; }
-  .chat-images { margin-top: 8px; max-height: none; }
-  .chat-img { width: 160px; min-height: 80px; }
   th.check, td.check { width: 32px; text-align: center; }
+  @media (max-width: 720px) {
+    body { padding: 12px 12px 24px; }
+    .toolbar input, .toolbar select,
+    .toolbar input[type="date"], .toolbar input#person {
+      flex: 1 1 140px; width: auto; min-width: 100px; max-width: none;
+    }
+  }
 </style>
 </head>
 <body>
@@ -134,6 +152,14 @@
 <div class="toolbar">
   <select id="session-filter"><option value="">全部会话</option></select>
   <input id="keyword" type="search" placeholder="搜索文本 / 发送人 / 编号">
+  <input id="person" type="text" placeholder="人物（QQ 号或昵称）" aria-label="人物筛选">
+  <input id="start-date" type="date" title="开始日期" aria-label="开始日期">
+  <input id="end-date" type="date" title="结束日期" aria-label="结束日期">
+  <select id="image-filter" aria-label="图片筛选">
+    <option value="">全部图片</option>
+    <option value="1">仅有图</option>
+    <option value="0">仅无图</option>
+  </select>
   <button id="btn-search" class="primary">搜索</button>
   <button id="btn-import">导入</button>
   <button id="btn-batch-delete" disabled>删除选中</button>
@@ -174,12 +200,12 @@
 </div>
 <div class="modal-mask" id="confirm-mask">
   <div class="modal">
-    <h2>确认删除</h2>
+    <h2 id="confirm-title">确认删除</h2>
     <p class="hint" id="confirm-text"></p>
     <div class="row">
       <span class="spacer"></span>
       <button id="btn-confirm-cancel">取消</button>
-      <button id="btn-confirm-delete" class="primary">删除</button>
+      <button id="btn-confirm-ok" class="primary">删除</button>
     </div>
   </div>
 </div>
@@ -205,8 +231,35 @@
     });
     return;
   }
-  var state = { page: 1, pageSize: 20, total: 0, keyword: "", session: "", rows: {}, selected: {} };
+  var state = {
+    page: 1, pageSize: 20, total: 0, pages: 1,
+    keyword: "", session: "", person: "", start: "", end: "", hasImage: "",
+    rows: {}, selected: {}, rebuilding: {}
+  };
+  var STATUS_TEXT = {
+    ready: "可发送 · 已固化图片",
+    legacy: "旧存档 · 待重建",
+    missing: "缺少素材"
+  };
+  var STATUS_CLASS = { ready: "status-ready", legacy: "status-legacy", missing: "status-missing" };
   var $ = function (id) { return document.getElementById(id); };
+
+  function statusText(status) {
+    return STATUS_TEXT[status] || "未知状态";
+  }
+
+  // 合并转发存档发送的是合并转发，不是图片；状态说明按发送方式区分。
+  function itemStatusText(item) {
+    if (item && item.status === "legacy" && item.transport === "forward")
+      return "旧存档 · 待重建为合并转发";
+    if (item && item.status === "ready" && item.transport === "forward")
+      return "可发送 · 合并转发";
+    return statusText(item && item.status);
+  }
+
+  function statusTag(status, item) {
+    return '<span class="tag ' + (STATUS_CLASS[status] || "") + '">' + esc(itemStatusText(item || {status: status})) + "</span>";
+  }
 
   function showAlert(kind, text) {
     var el = $("alert");
@@ -236,7 +289,7 @@
   }
 
   function totalPage() {
-    return Math.max(1, Math.ceil(state.total / state.pageSize));
+    return Math.max(1, state.pages || Math.ceil(state.total / state.pageSize));
   }
 
   function renderSessions(sessions) {
@@ -254,33 +307,47 @@
 
   function renderRows(quotes) {
     var tbody = $("tbody");
+    state.rows = {};
     if (!quotes || !quotes.length) {
       tbody.innerHTML = '<tr><td colspan="7" class="empty">暂无语录</td></tr>';
       updateBatchBtn();
       return;
     }
-    state.rows = {};
     var html = "";
     quotes.forEach(function (q) {
       state.rows[q.id] = q;
       var checked = state.selected[selectionKey(q.id, q.session)] ? " checked" : "";
-      var tags = [];
-      if (q.image_count > 0)
-        tags.push('<button class="tag img-tag" data-preview="' + esc(q.id) + '">图片 ×' + q.image_count + "</button>");
-      if (q.forward_count > 0) {
-        var imgs = 0;
-        (q.forward_images || []).forEach(function (n) { imgs += n; });
-        tags.push('<button class="tag img-tag" data-detail="' + esc(q.id) + '">聊天记录 ×' + q.forward_count + (imgs ? "（图 " + imgs + "）" : "") + "</button>");
+      var status = q.status || "";
+      var isForward = q.transport === "forward";
+      var tags = [statusTag(status, q)];
+      if (q.kind) tags.push('<span class="tag">' + esc(q.kind) + "</span>");
+      if (isForward) {
+        if (status === "ready")
+          tags.push('<span class="tag">合并转发 ×' + esc(q.forward_count || 0) + "</span>");
+      } else if (status === "ready" && q.image_count > 0) {
+        tags.push('<button class="tag img-tag" data-preview="' + esc(q.id) + '">预览图 ×' + esc(q.image_count) + "</button>");
       }
+      var rowError = (status !== "ready" && q.error)
+        ? '<div class="row-error">' + esc(q.error) + "</div>" : "";
+      var op = '<td class="op">';
+      if (status === "legacy") {
+        var busy = !!state.rebuilding[q.id];
+        op += '<button class="img-tag rebuild-btn" data-rebuild="' + esc(q.id) + '" data-session="'
+          + esc(q.session) + '"' + (busy ? " disabled" : "") + ">"
+          + (busy ? "生成中…" : (q.transport === "forward" ? "重建转发" : "重建图片")) + "</button> ";
+      }
+      op += '<button class="img-tag" data-detail="' + esc(q.id) + '">详情</button> ';
+      op += '<button class="danger-link" data-del="' + esc(q.id) + '" data-session="'
+        + esc(q.session) + '">删除</button></td>';
       html += "<tr>"
         + '<td class="check"><input type="checkbox" class="row-check" data-id="' + esc(q.id) + '" data-session="' + esc(q.session) + '"' + checked + "></td>"
         + '<td class="code" title="' + esc(q.id) + '"><button class="img-tag" data-info="' + esc(q.id) + '">' + esc(q.code) + "</button></td>"
         + '<td class="sender" title="' + esc(q.sender_id) + '">' + esc(q.sender_name) + "</td>"
         + '<td class="content"><div class="text" title="' + esc(q.text) + '">' + esc(q.text || "") + "</div>"
-        + (tags.length ? '<div class="meta">' + tags.join("") + "</div>" : "") + "</td>"
+        + '<div class="meta">' + tags.join("") + "</div>" + rowError + "</td>"
         + '<td class="session" title="' + esc(q.session) + '">' + esc(q.session) + "</td>"
         + '<td class="time">' + fmtTime(q.archived_at_ts) + "</td>"
-        + '<td class="op"><button class="danger-link" data-del="' + esc(q.id) + '" data-session="' + esc(q.session) + '">删除</button></td>'
+        + op
         + "</tr>";
     });
     tbody.innerHTML = html;
@@ -296,20 +363,29 @@
 
   async function loadQuotes() {
     var tbody = $("tbody");
-    tbody.innerHTML = '<tr><td colspan="6" class="empty">加载中…</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="7" class="empty">加载中…</td></tr>';
     try {
       // bridge 返回值即信封中的 data(父窗口已解包;出错时直接抛 Error)
-      var data = (await bridge.apiGet("api/quotes", {
+      var params = {
         page: state.page,
         page_size: state.pageSize,
         keyword: state.keyword,
         session: state.session,
-      })) || {};
-      state.total = data.total || 0;
-      renderRows(data.quotes);
+        person: state.person,
+        start: state.start,
+        end: state.end,
+      };
+      if (state.hasImage !== "") params.has_image = state.hasImage;
+      var data = (await bridge.apiGet("api/quotes", params)) || {};
+      state.total = Number(data.total) || 0;
+      state.page = Math.max(1, Number(data.page) || state.page);
+      state.pages = Math.max(1, Number(data.pages) || Math.ceil(state.total / state.pageSize));
+      renderRows(data.quotes || []);
       renderPager();
     } catch (e) {
-      tbody.innerHTML = '<tr><td colspan="6" class="empty">加载失败：' + esc(e.message || e) + "</td></tr>";
+      state.rows = {};
+      tbody.innerHTML = '<tr><td colspan="7" class="empty">加载失败：' + esc(e.message || e) + "</td></tr>";
+      updateBatchBtn();
     }
   }
 
@@ -322,13 +398,28 @@
 
   // iframe sandbox 未包含 allow-modals,window.confirm 会被浏览器静默阻止:
   // 用页面内自定义确认弹窗替代
-  var pendingDelete = null;
+  var pendingConfirm = null;
+
+  function openConfirm(title, text, okText, action) {
+    pendingConfirm = action;
+    $("confirm-title").textContent = title;
+    $("confirm-text").textContent = text;
+    $("btn-confirm-ok").textContent = okText;
+    $("confirm-mask").classList.add("show");
+  }
+
+  function closeConfirm() {
+    pendingConfirm = null;
+    $("confirm-mask").classList.remove("show");
+  }
 
   function askDelete(id, session) {
-    pendingDelete = { id: id, session: session };
-    $("confirm-text").textContent =
-      "确定删除编号为 " + id.slice(0, 8) + " 的语录吗？此操作不可恢复。";
-    $("confirm-mask").classList.add("show");
+    openConfirm(
+      "确认删除",
+      "确定删除编号为 " + id.slice(0, 8) + " 的语录吗？此操作不可恢复。",
+      "删除",
+      function () { return doDelete(id, session); }
+    );
   }
 
   function askBatchDelete() {
@@ -336,10 +427,22 @@
       return state.selected[k];
     });
     if (!items.length) return;
-    pendingDelete = { batch: true, items: items };
-    $("confirm-text").textContent =
-      "确定删除选中的 " + items.length + " 条语录吗？此操作不可恢复。";
-    $("confirm-mask").classList.add("show");
+    openConfirm(
+      "确认删除",
+      "确定删除选中的 " + items.length + " 条语录吗？此操作不可恢复。",
+      "删除",
+      function () { return doBatchDelete(items); }
+    );
+  }
+
+  function askRebuild(id, session) {
+    openConfirm(
+      "确认重建图片",
+      "确定为编号为 " + id.slice(0, 8) + " 的旧存档生成发送图片吗？" +
+        "将会保存固化图片，生成可能需要一点时间。",
+      "重建图片",
+      function () { return doRebuild(id); }
+    );
   }
 
   async function doBatchDelete(items) {
@@ -364,17 +467,7 @@
     }
   }
 
-  async function doDelete() {
-    if (!pendingDelete) return;
-    var pending = pendingDelete;
-    pendingDelete = null;
-    $("confirm-mask").classList.remove("show");
-    if (pending.batch) {
-      await doBatchDelete(pending.items);
-      return;
-    }
-    var id = pending.id;
-    var session = pending.session;
+  async function doDelete(id, session) {
     try {
       await bridge.apiPost("api/quotes/delete", { id: id, session: session });
       showAlert("success", "已删除编号为 " + id.slice(0, 8) + " 的语录。");
@@ -383,6 +476,34 @@
     } catch (e) {
       showAlert("error", "删除失败：" + (e.message || e));
     }
+  }
+
+  async function doRebuild(id) {
+    if (state.rebuilding[id]) return;
+    state.rebuilding[id] = true;
+    refreshRebuildButtons();
+    try {
+      var data = (await bridge.apiPost("api/quotes/rebuild", { id: id })) || {};
+      if (data.status && data.status !== "ready") {
+        throw new Error("重建未完成，当前状态：" + statusText(data.status));
+      }
+      showAlert("success", "编号为 " + id.slice(0, 8) + " 的存档已重建，图片已固化。");
+      await loadQuotes();
+    } catch (e) {
+      showAlert("error", "重建失败：" + (e.message || e));
+    } finally {
+      delete state.rebuilding[id];
+      refreshRebuildButtons();
+    }
+  }
+
+  // 不重新渲染整张表，只同步所有“重建图片”按钮的状态
+  function refreshRebuildButtons() {
+    Array.prototype.slice.call(document.querySelectorAll("button[data-rebuild]")).forEach(function (btn) {
+      var busy = !!state.rebuilding[btn.dataset.rebuild];
+      btn.disabled = busy;
+      btn.textContent = busy ? "生成中…" : "重建图片";
+    });
   }
 
   // 控制弹窗标题行显隐(详情弹窗不显示标题)
@@ -415,10 +536,17 @@
     var body = $("preview-body");
     body.innerHTML = "";
     $("preview-mask").classList.add("show");
+    var statusLine = itemStatusText(item);
+    if (item.status !== "ready" && item.error) statusLine += "（" + item.error + "）";
+    var infoForward = item.transport === "forward";
     var rows = [
       ["编号", item.id || item.code],
       ["发送人", (item.sender_name || "未知用户") + "（" + (item.sender_id || "—") + "）"],
-      ["收录人", item.archived_by_name || "—"],
+      ["类型", item.kind || "普通消息"],
+      ["状态", statusLine],
+      infoForward
+        ? ["发送方式", "合并转发 · " + (Number(item.forward_count) || 0) + " 条子消息（图片另存于本地原件）"]
+        : ["固化图片", (item.status === "ready" ? "可预览 " : "暂无预览，") + (Number(item.image_count) || 0) + " 张"],
       ["收录时间", fmtTime(item.archived_at_ts)],
     ];
     rows.forEach(function (row) {
@@ -438,7 +566,7 @@
 
   async function openDetail(item) {
     setTitleVisible(true);
-    $("preview-title").textContent = "聊天记录预览";
+    $("preview-title").textContent = "语录详情";
     var body = $("preview-body");
     body.innerHTML = '<p class="empty">加载中…</p>';
     $("preview-mask").classList.add("show");
@@ -457,64 +585,48 @@
     }
   }
 
-  function appendImages(body, data, node, count) {
-    if (!count) return;
-    var imgs = document.createElement("div");
-    imgs.className = "preview-body chat-images";
-    for (var i = 0; i < count; i++) {
-      var imgBox = document.createElement("div");
-      imgBox.className = "preview-img chat-img";
-      imgBox.innerHTML = '<span class="empty">加载中…</span>';
-      imgs.appendChild(imgBox);
-      loadPreviewImage(imgBox, data.id, i, node);
-    }
-    body.appendChild(imgs);
+  function addInfoRow(body, label, value) {
+    var box = document.createElement("div");
+    box.className = "chat-node";
+    var l = document.createElement("div");
+    l.className = "chat-sender";
+    l.textContent = label;
+    var v = document.createElement("div");
+    v.className = "chat-text";
+    v.textContent = value;
+    box.appendChild(l);
+    box.appendChild(v);
+    body.appendChild(box);
   }
 
   function renderDetail(body, data) {
     body.innerHTML = "";
-    // 主消息:与聊天记录子消息同样形态(发送人 + 内容);
-    // 纯聊天记录(无外层文本)时不显示主消息节点
-    var mainText = (data.text || "").replace("[聊天记录]", "").trim();
-    var hasNodes = (data.forward_nodes || []).length > 0;
-    if (mainText || !hasNodes) {
-      var mainBox = document.createElement("div");
-      mainBox.className = "chat-node";
-      var mainSender = document.createElement("div");
-      mainSender.className = "chat-sender";
-      mainSender.textContent = data.sender_name || "未知用户";
-      mainBox.appendChild(mainSender);
-      if (mainText) {
-        var t = document.createElement("div");
-        t.className = "chat-text";
-        t.textContent = mainText;
-        mainBox.appendChild(t);
-      }
-      body.appendChild(mainBox);
-      appendImages(body, data, -1, data.image_count || 0);
+    // 详情只展示存档元信息与完整文本，不再渲染转发节点或远程图片。
+    addInfoRow(body, "发送人", data.sender_name || "未知用户");
+    addInfoRow(body, "类型", data.kind || "普通消息");
+    var statusLine = itemStatusText(data);
+    if (data.error) statusLine += "（" + data.error + "）";
+    addInfoRow(body, "状态", statusLine);
+    addInfoRow(body, "来源", data.pristine ? "无损原件" : "旧资源");
+    var detailForward = data.transport === "forward";
+    if (detailForward) {
+      addInfoRow(
+        body,
+        "发送方式",
+        "合并转发 · " + (Number(data.forward_count) || 0) + " 条子消息" +
+          (data.has_release ? " · 本地快照已固化" : " · 快照未固化")
+      );
+    } else {
+      var pc = Number(data.preview_count) || 0;
+      addInfoRow(
+        body,
+        "固化预览",
+        (data.has_release ? "已固化" : "未固化") + " · 预览图 " + pc + " 张"
+      );
     }
-    (data.forward_nodes || []).forEach(function (node, nd) {
-      var box = document.createElement("div");
-      box.className = "chat-node";
-      var sender = document.createElement("div");
-      sender.className = "chat-sender";
-      sender.textContent = node.sender_name || "未知用户";
-      if (node.time) {
-        var timeEl = document.createElement("span");
-        timeEl.className = "chat-time";
-        timeEl.textContent = fmtTime(node.time);
-        sender.appendChild(timeEl);
-      }
-      box.appendChild(sender);
-      if (node.text) {
-        var nodeText = document.createElement("div");
-        nodeText.className = "chat-text";
-        nodeText.textContent = node.text;
-        box.appendChild(nodeText);
-      }
-      body.appendChild(box);
-      appendImages(body, data, nd, node.image_count || 0);
-    });
+    addInfoRow(body, "编号", data.id || data.code || "—");
+    addInfoRow(body, "会话", data.session || "—");
+    addInfoRow(body, "完整文本", data.text || "（无文字内容）");
   }
 
   function openPreview(item) {
@@ -527,60 +639,62 @@
   }
 
   function renderPreview(body, item) {
-    var parts = [];
-    var n = item.image_count || 0;
-    for (var i = 0; i < n; i++) {
-      parts.push({ index: i, node: -1, label: n > 1 ? "图片 " + (i + 1) : "图片" });
+    // 合并转发发送的是合并转发消息，没有图片预览可看。
+    if (item.transport === "forward") {
+      body.innerHTML = '<p class="empty">合并转发存档以合并转发发送，没有图片预览；可在「详情」中查看发送方式与文本。</p>';
+      return;
     }
-    var fi = item.forward_images || [];
-    for (var nd = 0; nd < fi.length; nd++) {
-      for (var j = 0; j < fi[nd]; j++) {
-        parts.push({
-          index: j,
-          node: nd,
-          label: "聊天记录 " + (nd + 1) + (fi[nd] > 1 ? " 图 " + (j + 1) : ""),
-        });
-      }
+    // 仅已固化(ready)且清单非空的条目可预览；序号为固化清单 0-based 序号。
+    if (item.status !== "ready") {
+      var msg = "该存档" + statusText(item.status) + "，暂无固化图片可预览。";
+      if (item.error) msg += "\n" + item.error;
+      body.innerHTML = '<p class="empty">' + esc(msg) + "</p>";
+      return;
     }
-    if (!parts.length) {
-      body.innerHTML = '<p class="empty">该语录没有图片。</p>';
+    var n = Number(item.image_count) || 0;
+    if (n <= 0) {
+      body.innerHTML = '<p class="empty">该语录的固化清单没有图片。</p>';
       return;
     }
     body.innerHTML = "";
-    parts.forEach(function (p) {
+    for (var i = 0; i < n; i++) {
       var cell = document.createElement("div");
       cell.className = "preview-cell";
       var label = document.createElement("div");
       label.className = "preview-label";
-      label.textContent = p.label;
+      label.textContent = n > 1 ? "固化图片 " + (i + 1) + " / " + n : "固化图片";
       var imgBox = document.createElement("div");
       imgBox.className = "preview-img";
       imgBox.innerHTML = '<span class="empty">加载中…</span>';
       cell.appendChild(label);
       cell.appendChild(imgBox);
       body.appendChild(cell);
-      loadPreviewImage(imgBox, item.id, p.index, p.node);
-    });
+      loadPreviewImage(imgBox, item.id, i);
+    }
   }
 
-  async function loadPreviewImage(container, quoteId, index, node) {
+  async function loadPreviewImage(container, quoteId, index) {
     try {
-      // 优先本地存档(base64 data URL,规避 <img src> 无法携带认证头);
-      // 无本地存档时 API 返回远程 URL 回退展示
+      // v2 只展示固化清单里的本地图片(base64 data URL);
+      // 无图片时不回退远程 URL,不再伪装成可发送存档。
       var data = await bridge.apiGet("api/image", {
         quote_id: quoteId,
         index: index,
-        node: node,
       });
-      if (data && data.b64) {
-        container.innerHTML =
-          '<img src="data:' + (data.mime || "image/png") + ';base64,' + data.b64 + '" alt="语录图片">';
-      } else if (data && data.url) {
-        container.innerHTML =
-          '<img src="' + esc(data.url) + '" alt="语录图片" referrerpolicy="no-referrer">';
-      } else {
+      if (!data || !data.b64) {
         container.innerHTML = '<span class="empty">无法加载</span>';
+        return;
       }
+      if (!/^[A-Za-z0-9+/=\r\n]+$/.test(String(data.b64))) {
+        container.innerHTML = '<span class="empty">图片数据无效</span>';
+        return;
+      }
+      var img = document.createElement("img");
+      img.alt = "固化图片 " + (index + 1);
+      var mime = /^image\/[a-z0-9.+-]+$/i.test(String(data.mime || "")) ? data.mime : "image/png";
+      img.src = "data:" + mime + ";base64," + data.b64;
+      container.innerHTML = "";
+      container.appendChild(img);
     } catch (e) {
       container.innerHTML = '<span class="empty">加载失败</span>';
     }
@@ -612,24 +726,38 @@
     }
   }
 
+  // 读取全部筛选控件；keyword 原样传给后端(后端按词与折叠语义处理)。
+  function readFilters() {
+    state.keyword = $("keyword").value.trim();
+    state.session = $("session-filter").value;
+    state.person = $("person").value.trim();
+    state.start = $("start-date").value;
+    state.end = $("end-date").value;
+    state.hasImage = $("image-filter").value;
+  }
+
+  function applyFilters() {
+    readFilters();
+    state.page = 1;
+    if (state.start && state.end && state.start > state.end) {
+      showAlert("error", "开始日期不能晚于结束日期。");
+      return;
+    }
+    return loadQuotes();
+  }
+
   function bind() {
-    $("btn-search").addEventListener("click", function () {
-      state.keyword = $("keyword").value.trim();
-      state.session = $("session-filter").value;
-      state.page = 1;
-      loadQuotes();
+    $("btn-search").addEventListener("click", function () { applyFilters(); });
+    ["keyword", "person"].forEach(function (id) {
+      $(id).addEventListener("keydown", function (e) {
+        if (e.key === "Enter") $("btn-search").click();
+      });
     });
-    $("keyword").addEventListener("keydown", function (e) {
-      if (e.key === "Enter") $("btn-search").click();
-    });
-    $("session-filter").addEventListener("change", function () {
-      state.session = this.value;
-      state.page = 1;
-      loadQuotes();
+    ["session-filter", "image-filter", "start-date", "end-date"].forEach(function (id) {
+      $(id).addEventListener("change", function () { applyFilters(); });
     });
     $("btn-refresh").addEventListener("click", async function () {
-      state.keyword = $("keyword").value.trim();
-      state.session = $("session-filter").value;
+      readFilters();
       await loadSessions();
       await loadQuotes();
     });
@@ -668,6 +796,13 @@
       if (detailBtn) {
         var detailItem = state.rows[detailBtn.dataset.detail];
         if (detailItem) openDetail(detailItem);
+        return;
+      }
+      var rebuildBtn = e.target.closest("button[data-rebuild]");
+      if (rebuildBtn) {
+        if (!rebuildBtn.disabled) {
+          askRebuild(rebuildBtn.dataset.rebuild, rebuildBtn.dataset.session);
+        }
         return;
       }
       var infoBtn = e.target.closest("button[data-info]");
@@ -717,21 +852,29 @@
     });
     $("btn-batch-delete").addEventListener("click", askBatchDelete);
     $("btn-confirm-cancel").addEventListener("click", function () {
-      pendingDelete = null;
-      $("confirm-mask").classList.remove("show");
+      closeConfirm();
     });
     $("confirm-mask").addEventListener("click", function (e) {
       if (e.target === this) {
-        pendingDelete = null;
-        this.classList.remove("show");
+        closeConfirm();
       }
     });
-    $("btn-confirm-delete").addEventListener("click", doDelete);
+    $("btn-confirm-ok").addEventListener("click", function () {
+      var action = pendingConfirm;
+      closeConfirm();
+      if (action) action();
+    });
     $("btn-preview-close").addEventListener("click", function () {
       $("preview-mask").classList.remove("show");
     });
     $("preview-mask").addEventListener("click", function (e) {
       if (e.target === this) this.classList.remove("show");
+    });
+    document.addEventListener("keydown", function (e) {
+      if (e.key !== "Escape") return;
+      if ($("confirm-mask").classList.contains("show")) closeConfirm();
+      if ($("preview-mask").classList.contains("show")) $("preview-mask").classList.remove("show");
+      if ($("import-mask").classList.contains("show")) $("import-mask").classList.remove("show");
     });
   }
 

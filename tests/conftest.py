@@ -7,8 +7,9 @@ import sys
 import types
 from pathlib import Path
 
-# tests/ -> 插件目录 -> data/plugins(包导入根)
-PLUGINS_DIR = Path(__file__).resolve().parent.parent.parent
+# tests/ -> 插件目录；以包名 astrbot_plugin_archiver 暴露给测试（兼容 worktree 路径）。
+PLUGIN_DIR = Path(__file__).resolve().parent.parent
+PLUGINS_DIR = PLUGIN_DIR.parent
 
 # storage 数据目录占位,由 fixture 重定向到 tmp_path
 _BASE = [str(Path(__file__).resolve().parent)]
@@ -335,12 +336,55 @@ def _install_astrbot_stubs():
     sys.modules["astrbot.core.utils.quoted_message.chain_parser"] = fake_chain_parser
 
 
+sys.modules.setdefault("astrbot_plugin_archiver", types.ModuleType("astrbot_plugin_archiver"))
+__path__ = [str(PLUGIN_DIR)]
+sys.modules["astrbot_plugin_archiver"].__path__ = __path__
+
 _install_astrbot_stubs()
-sys.path.insert(0, str(PLUGINS_DIR))
 
 import pytest  # noqa: E402
+from astrbot_plugin_archiver.models import Quote  # noqa: E402
+from astrbot_plugin_archiver.v2_store import V2Store  # noqa: E402
+from astrbot_plugin_archiver.service import Service  # noqa: E402
 
-from astrbot_plugin_archiver.storage import Quote, QuoteStorage  # noqa: E402
+
+import shutil as _shutil
+import tempfile as _tempfile
+
+_SCRATCH_ROOT = [None]
+_SCRATCH_SEQ = [0]
+
+
+@pytest.fixture(autouse=True)
+def _isolated_data_root(request):
+    """Windows 沙箱下 pytest tmp_path 的 mkdir(0700) 会被拒绝；直接在进程临时目录
+    下用普通 mkdir 建每测试独立目录，并让插件通过 StarTools 使用它。"""
+    from astrbot.api.star import StarTools
+
+    seq = _SCRATCH_SEQ[0]
+    _SCRATCH_SEQ[0] += 1
+    safe = "".join(ch if ch.isalnum() or ch in "_-" else "_" for ch in request.node.name)[:40]
+    base = Path(_tempfile.gettempdir()) / f"archiver_test_{seq:04d}_{safe}"
+    if base.exists():
+        _shutil.rmtree(base, ignore_errors=True)
+    base.mkdir()
+    old_fn = StarTools.get_data_dir
+    old_base = _BASE[0]
+    StarTools.get_data_dir = staticmethod(lambda name: base / name)
+    _BASE[0] = str(base)
+    request.node._archiver_data_root = str(base)
+    try:
+        yield
+    finally:
+        StarTools.get_data_dir = old_fn
+        _BASE[0] = old_base
+        _shutil.rmtree(base, ignore_errors=True)
+
+
+@pytest.fixture
+def tmp_path(request):
+    """可写的每测试临时目录（不经过 pytest 在 Windows 沙箱中受限的 0700 mkdir）。"""
+    return Path(request.node._archiver_data_root)
 
 UMO_GROUP = "aiocqhttp:GroupMessage:12345"
 UMO_OTHER = "aiocqhttp:GroupMessage:99999"
@@ -363,7 +407,13 @@ class FakeBotApi:
         self.responses = responses or {}
 
     async def call_action(self, action, **params):
-        return self.responses.get(action)
+        value = self.responses.get(action)
+        if callable(value):
+            result = value(**params)
+            if hasattr(result, "__await__"):
+                return await result
+            return result
+        return value
 
 
 class FakeBot:
@@ -428,10 +478,13 @@ class FakeEvent:
         return self._uid
 
     def get_sender_name(self):
-        return "tester"
+        return getattr(self, "_sender_name", "tester")
 
     def get_platform_name(self):
         return self._platform_name
+
+    def get_message_str(self):
+        return self.message_str
 
     def plain_result(self, msg):
         return ("plain", msg)
@@ -532,9 +585,15 @@ def collect(agen):
 
 @pytest.fixture
 def storage(tmp_path):
-    """QuoteStorage 实例,数据目录重定向到 pytest 临时目录。"""
-    _BASE[0] = str(tmp_path)
-    return QuoteStorage("astrbot_plugin_archiver")
+    """V2Store 实例,数据目录重定向到 pytest 临时目录。"""
+    from astrbot.api.star import StarTools
+
+    old = StarTools.get_data_dir
+    StarTools.get_data_dir = staticmethod(lambda name: Path(tmp_path) / name)
+    try:
+        yield V2Store("astrbot_plugin_archiver")
+    finally:
+        StarTools.get_data_dir = old
 
 
 @pytest.fixture
