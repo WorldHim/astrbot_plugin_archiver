@@ -455,9 +455,12 @@ def test_forward_text_archive_sends_forward_not_image(storage, monkeypatch):
     assert data["user_id"] == "30001" and data["nickname"] == "甲" and data["time"] == 1700000000
     assert {"type": "text", "data": {"text": "纯文字转发"}} in data["content"]
     assert msgs[-1]["data"]["nickname"] == "语录档案"
+    assert msgs[-1]["data"]["user_id"] == "9000"
     assert msgs[-1]["data"]["content"][0]["data"]["text"].startswith("编号：")
     assert storage.release(out["id"]) == []
-    assert len(storage.get_forward_release(out["id"])["messages"]) == 2
+    stored = storage.get_forward_release(out["id"])["messages"]
+    assert len(stored) == 2
+    assert stored[-1]["sender_id"] == ""
 
 
 def test_forward_images_embedded_from_local_originals(storage):

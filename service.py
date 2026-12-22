@@ -30,8 +30,8 @@ from .constants import (
 )
 from .content import DocumentError, ParsedMessage, extract_message
 from .forward import (
-    ForwardPayloadError, build_forward_release, normalize_forward_message,
-    payload_images, to_onebot_messages,
+    ForwardPayloadError, apply_info_sender, build_forward_release,
+    normalize_forward_message, payload_images, to_onebot_messages,
 )
 from .models import Quote
 from .onebot import OneBotClient, OneBotError
@@ -374,6 +374,7 @@ class Service:
                 messages = to_onebot_messages(payload, images)
             except ForwardPayloadError as exc:
                 raise ArchiveError(str(exc)) from exc
+            messages = apply_info_sender(messages, str(event.get_self_id() or ""))
             try:
                 sent_id = await self.onebot.send_forward(event, messages)
             except OneBotError as exc:

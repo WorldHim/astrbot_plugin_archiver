@@ -202,5 +202,26 @@ def to_onebot_messages(
     return out
 
 
+def apply_info_sender(messages: list[dict[str, Any]], user_id: str) -> list[dict[str, Any]]:
+    """给末尾「语录档案」信息节点补上发送者 QQ 号，避免 user_id=0 时无头像。
+
+    只改发送时的节点副本，不回写本地快照；其他节点和真实发送人保持原样。
+    """
+    uid = str(user_id or "").strip()
+    if not uid or uid == "0":
+        return messages
+    out: list[dict[str, Any]] = []
+    for message in messages:
+        item = dict(message)
+        data = item.get("data")
+        if (isinstance(data, dict) and data.get("nickname") == INFO_NODE_NAME
+                and str(data.get("user_id") or "") in ("", "0")):
+            data = dict(data)
+            data["user_id"] = uid
+            item["data"] = data
+        out.append(item)
+    return out
+
+
 def payload_node_count(payload: Mapping[str, Any]) -> int:
     return len(payload.get("messages") or []) if isinstance(payload, dict) else 0
