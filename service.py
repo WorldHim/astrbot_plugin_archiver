@@ -161,11 +161,11 @@ class Service:
         reply_id = self._reply_id(event)
         if not reply_id:
             raise ArchiveError("请回复一条消息并发送 /保存。")
-        kind, session_id = OneBotClient.session(event)
-        if kind == "group":
-            umo = event.unified_msg_origin
-        else:
-            umo = event.unified_msg_origin
+        try:
+            kind, session_id = OneBotClient.session(event)
+        except OneBotError as exc:
+            raise ArchiveError(f"无法识别当前会话：{exc}") from exc
+        umo = str(event.unified_msg_origin)
         existing = self.storage.find_archive_by_message(umo, reply_id)
         if existing is not None:
             if existing.status == "legacy":

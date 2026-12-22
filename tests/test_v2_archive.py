@@ -647,3 +647,38 @@ def test_forward_gif_original_bytes_preserved_in_snapshot(storage):
     send = [c for c in ob.calls if c[0] == "send_group_forward_msg"][-1][1]["messages"]
     sent = [b for b in send[0]["data"]["content"] if b["type"] == "image"][0]
     assert _b64.b64decode(sent["data"]["file"][9:]) == gif
+
+
+def test_rebuilt_legacy_archive_sends_with_custom_platform_id_umo(storage):
+    """End-to-end: legacy -> rebuild -> /语录 with real UMO prefix (e.g. "default:...")."""
+    svc, _ = make_service(storage)
+    Quote = __import__("astrbot_plugin_archiver.models", fromlist=["Quote"]).Quote
+    umo = "default:GroupMessage:54321"
+    imgdir = storage._base_dir / "images"; imgdir.mkdir(parents=True, exist_ok=True)
+    (imgdir / "r.png").write_bytes(png_bytes((20, 14)))
+    q = Quote(id="7" * 32, session=umo, message_id="old7", sender_id="1", sender_name="旧人",
+              text="旧图重建", images=[{"path": "images/r.png", "url": ""}], archived_at_ts=1.0)
+    with storage._db() as conn:
+        storage._import_legacy_quote(conn, q)
+    rec = run(svc.rebuild_legacy(q.id))
+    assert rec.status == "ready"
+    ob = OneBot({})
+    ev = reply_event(reply_id="x", onebot=ob, umo=umo, group_id="54321")
+    sent = run(svc.send_archive(ev, rec))
+    assert sent
+    sends = [(a, p) for a, p in ob.calls if a.startswith("send_")]
+    assert len(sends) == 1 and sends[0][0] == "send_group_msg"
+    assert sends[0][1]["group_id"] == 54321
+
+
+def test_archive_session_error_is_reported_as_archive_error(storage):
+    """Unknown session must surface as ArchiveError, not the generic 'cannot save' text."""
+    svc, _ = make_service(storage)
+    ob = OneBot({"m1": make_raw(mid="m1", text="x")})
+    ev = reply_event(reply_id="m1", onebot=ob, umo="", group_id="")
+    # FakeEvent replaces empty UMO with a default; clear all session sources.
+    ev.unified_msg_origin = ""
+    ev._uid = ""
+    with pytest.raises(ArchiveError) as e:
+        run(svc.archive(ev))
+    assert "无法识别当前会话" in str(e.value)

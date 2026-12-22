@@ -341,3 +341,57 @@ def test_save_forward_preview_sends_forward_and_quote_replays_after_deletion(tmp
             "SELECT message_id FROM sent_messages WHERE session=?", ("aiocqhttp:GroupMessage:12345",))]
     assert len(ids) == 2  # save preview + replay
     assert all(svc.storage.find_quote_id_by_sent_message("aiocqhttp:GroupMessage:12345", i) for i in ids)
+
+
+def test_custom_platform_instance_id_umo_save_and_quote(tmp_path):
+    """Real AstrBot UMO prefix is platform_meta.id (e.g. "default"), not "aiocqhttp"."""
+    from conftest import collect
+    plugin = _plugin(base=tmp_path)
+    umo = "default:GroupMessage:12345"
+    ob = OneBot({"u1": make_raw(mid="u1", text="实例ID前缀保存")})
+    ev = reply_event(reply_id="u1", onebot=ob, umo=umo, group_id="12345")
+    out = collect(plugin.rudian(ev))
+    assert out and "已收录，编号：" in out[0][1], out
+    sends = [a for a, _ in ob.calls if a.startswith("send_")]
+    assert sends == ["send_group_msg"]
+    code = out[0][1].split("编号：")[1][:8]
+    ev2 = reply_event(reply_id="x", onebot=ob, umo=umo, group_id="12345")
+    out2 = collect(plugin.laidiandian(ev2, code))
+    assert out2 == []
+    sends2 = [a for a, _ in ob.calls if a.startswith("send_")]
+    assert sends2 == ["send_group_msg", "send_group_msg"]
+
+
+def test_custom_platform_instance_id_private_umo(tmp_path):
+    from conftest import collect
+    plugin = _plugin(base=tmp_path)
+    umo = "napcat-main:FriendMessage:777"
+    ob = OneBot({"p2": make_raw(mid="p2", text="私聊实例ID前缀")})
+    ev = reply_event(reply_id="p2", onebot=ob, umo=umo, group_id="")
+    out = collect(plugin.rudian(ev))
+    assert out and "已收录，编号：" in out[0][1], out
+    assert [a for a, _ in ob.calls if a.startswith("send_")] == ["send_private_msg"]
+    code = out[0][1].split("编号：")[1][:8]
+    out2 = collect(plugin.laidiandian(reply_event(reply_id="x", onebot=ob, umo=umo, group_id=""), code))
+    assert out2 == []
+    assert [a for a, _ in ob.calls if a.startswith("send_")] == ["send_private_msg", "send_private_msg"]
+
+
+def test_session_parser_accepts_any_platform_instance_prefix():
+    from astrbot_plugin_archiver.onebot import OneBotClient, OneBotError
+    class E:
+        def __init__(self, umo, group="", sender=""):
+            self.unified_msg_origin = umo
+            self._group = group
+            self._sender = sender
+        def get_group_id(self): return self._group
+        def get_sender_id(self): return self._sender
+    assert OneBotClient.session(E("default:GroupMessage:12345")) == ("group", "12345")
+    assert OneBotClient.session(E("my-bot-2:FriendMessage:777")) == ("private", "777")
+    assert OneBotClient.session(E("whatever:GroupMessage:abc:def")) == ("group", "abc:def")
+    assert OneBotClient.session(E("aiocqhttp:PrivateMessage:42")) == ("private", "42")
+    # malformed/missing UMO falls back to event ids
+    assert OneBotClient.session(E("", group="9001")) == ("group", "9001")
+    assert OneBotClient.session(E("", sender="8801")) == ("private", "8801")
+    with pytest.raises(OneBotError):
+        OneBotClient.session(E(""))

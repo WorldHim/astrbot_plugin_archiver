@@ -71,22 +71,32 @@ class OneBotClient:
 
     @staticmethod
     def session(event: Any) -> tuple[str, str]:
-        """返回 ("group"|"private", session_id)，来源为统一事件来源。"""
+        """返回 ("group"|"private", session_id)。
+
+        AstrBot 的 unified_msg_origin 前缀是**平台实例 ID**（例如默认的
+        "default"，用户也可自定义），并不是适配器类型名 aiocqhttp；适配器
+        类型由 get_platform_name() 判定。这里只解析第二段消息类型与第三段
+        会话 ID，不校验实例前缀。
+        """
         umo = str(getattr(event, "unified_msg_origin", "") or "")
-        parts = umo.split(":")
+        parts = umo.split(":", 2)
+        kinds = {
+            "groupmessage": "group",
+            "friendmessage": "private",
+            "privatemessage": "private",
+        }
         # AstrBot 的 MessageType 实际值是 GroupMessage / FriendMessage /
         # OtherMessage；部分旧数据里私聊会话也写作 PrivateMessage，一并兼容。
-        if (
-            len(parts) < 3
-            or parts[0].lower() != PLATFORM_NAME
-            or parts[1].lower() not in {"groupmessage", "friendmessage", "privatemessage"}
-            or not parts[2]
-        ):
-            raise OneBotError("无法识别的 OneBot 会话")
-        return (
-            "group" if parts[1].lower() == "groupmessage" else "private",
-            ":".join(parts[2:]),
-        )
+        if len(parts) == 3 and parts[1].strip().lower() in kinds and parts[2].strip():
+            return kinds[parts[1].strip().lower()], parts[2]
+        # UMO 缺失/格式异常时按事件自带字段兜底：有群号是群聊，否则按私聊。
+        group_id = str(getattr(event, "get_group_id", lambda: "")() or "").strip()
+        if group_id:
+            return "group", group_id
+        sender_id = str(getattr(event, "get_sender_id", lambda: "")() or "").strip()
+        if sender_id:
+            return "private", sender_id
+        raise OneBotError("无法识别的 OneBot 会话")
 
     @staticmethod
     def raw_event(event: Any) -> dict[str, Any]:
